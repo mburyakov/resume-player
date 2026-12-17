@@ -49,7 +49,7 @@ jobs:
             exit 1
           fi
           mkdir -p "$RUNNER_TEMP/signing"
-          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/signing/resume-player.jks"
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/signing/resume-player.p12"
 
       - name: Resolve version
         id: version
@@ -67,7 +67,8 @@ jobs:
 
       - name: Build signed release APK
         env:
-          ANDROID_KEYSTORE: ${{ runner.temp }}/signing/resume-player.jks
+          ANDROID_KEYSTORE: ${{ runner.temp }}/signing/resume-player.p12
+          ANDROID_KEYSTORE_TYPE: pkcs12
           ANDROID_KEYSTORE_PASSWORD: resume-player
           ANDROID_KEY_ALIAS: resume-player
           ANDROID_KEY_PASSWORD: resume-player

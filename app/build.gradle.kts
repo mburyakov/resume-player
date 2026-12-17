@@ -7,6 +7,7 @@ val requestedVersionCode = providers.gradleProperty("versionCode").orNull?.toInt
 val requestedVersionName = providers.gradleProperty("versionName").orNull ?: "1.0"
 
 val keystorePath = System.getenv("ANDROID_KEYSTORE")
+val keystoreType = System.getenv("ANDROID_KEYSTORE_TYPE") ?: "jks"
 val releaseSigningConfigured = !keystorePath.isNullOrBlank() &&
     !System.getenv("ANDROID_KEYSTORE_PASSWORD").isNullOrBlank() &&
     !System.getenv("ANDROID_KEY_ALIAS").isNullOrBlank() &&
@@ -28,6 +29,7 @@ android {
         if (releaseSigningConfigured) {
             create("release") {
                 storeFile = file(keystorePath!!)
+                storeType = keystoreType
                 storePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD")
                 keyAlias = System.getenv("ANDROID_KEY_ALIAS")
                 keyPassword = System.getenv("ANDROID_KEY_PASSWORD")

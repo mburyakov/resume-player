@@ -60,28 +60,26 @@ volume or receive reliable hardware volume-button events while the screen is loc
 
 Releases are built by `.github/workflows/release.yml` on GitHub Actions.
 
-1. Run this once to create the signing keystore and print the secret value. The keystore is created
-   in a temporary directory and removed afterwards, so no file is left locally. The alias and both
-   passwords must match the values fixed in the workflow (`resume-player`):
+1. Run this once to create the signing key and print the secret value. The key and certificate live
+   only in shell variables; the PKCS#12 keystore is written straight to stdout, so no file is
+   created locally. The alias and both passwords must match the values fixed in the workflow
+   (`resume-player`):
 
    ```sh
-   TMP=$(mktemp -d) || exit 1
-   trap 'rm -rf "$TMP"' EXIT
-   keytool -genkeypair -keystore "$TMP/resume-player.jks" -alias resume-player \
-     -keyalg RSA -keysize 2048 -validity 10000 \
-     -storepass resume-player -keypass resume-player \
-     -dname 'CN=Resume Player' >/dev/null 2>&1 &&
-     base64 -i "$TMP/resume-player.jks" | tr -d '\n'
+   KEY=$(openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 2>/dev/null) &&
+   CERT=$(openssl req -new -x509 -key <(printf '%s\n' "$KEY") \
+     -days 3650 -subj '/CN=Resume Player' 2>/dev/null) &&
+   openssl pkcs12 -export -inkey <(printf '%s\n' "$KEY") \
+     -in <(printf '%s\n' "$CERT") -name resume-player \
+     -passout pass:resume-player 2>/dev/null | base64 | tr -d '\n'
    ```
-
-   On Linux, replace `base64 -i "$TMP/resume-player.jks" | tr -d '\n'` with
-   `base64 -w0 "$TMP/resume-player.jks"`.
 
 2. Add one repository secret:
 
    - `KEYSTORE_BASE64` — the text printed by the command above.
 
-   `keytool` creates the keystore; `base64` turns that file into one line of text for the secret.
+   `openssl` builds the PKCS#12 keystore in memory; `base64` turns it into one line of text for the
+   secret. The workflow decodes it into `resume-player.p12` and signs with `storeType = pkcs12`.
    The keystore lives only in `KEYSTORE_BASE64`: every release is signed by GitHub Actions from
    that secret, and no local copy is needed. Running the command again produces a different
    keystore, but that changes nothing until you replace the secret. Replacing `KEYSTORE_BASE64`
