@@ -60,18 +60,22 @@ volume or receive reliable hardware volume-button events while the screen is loc
 
 Releases are built by `.github/workflows/release.yml` on GitHub Actions.
 
-1. Run this once to create the signing keystore and print the secret value. The alias and both
+1. Run this once to create the signing keystore and print the secret value. The keystore is created
+   in a temporary directory and removed afterwards, so no file is left locally. The alias and both
    passwords must match the values fixed in the workflow (`resume-player`):
 
    ```sh
-   keytool -genkeypair -v -keystore resume-player.jks -alias resume-player \
+   TMP=$(mktemp -d) || exit 1
+   trap 'rm -rf "$TMP"' EXIT
+   keytool -genkeypair -keystore "$TMP/resume-player.jks" -alias resume-player \
      -keyalg RSA -keysize 2048 -validity 10000 \
      -storepass resume-player -keypass resume-player \
-     -dname 'CN=Resume Player' >/dev/null && base64 -i resume-player.jks | tr -d '\n'
+     -dname 'CN=Resume Player' >/dev/null 2>&1 &&
+     base64 -i "$TMP/resume-player.jks" | tr -d '\n'
    ```
 
-   On Linux, replace `base64 -i resume-player.jks | tr -d '\n'` with
-   `base64 -w0 resume-player.jks`.
+   On Linux, replace `base64 -i "$TMP/resume-player.jks" | tr -d '\n'` with
+   `base64 -w0 "$TMP/resume-player.jks"`.
 
 2. Add one repository secret:
 
@@ -80,8 +84,10 @@ Releases are built by `.github/workflows/release.yml` on GitHub Actions.
    `keytool` creates the keystore; `base64` turns that file into one line of text for the secret.
    Do not rerun the command for the same app: a new keystore means a new signature and Obtainium
    will refuse the update. The alias and passwords are deliberately simple and live in the
-   workflow: without the keystore in the secret they cannot sign anything. Keep the `.jks` file in a
-   safe place — it is the only thing that lets updates keep the same signature.
+   workflow: without the keystore in the secret they cannot sign anything.
+
+   GitHub does not show a secret's value again. After this command the keystore exists only in
+   `KEYSTORE_BASE64`; if you want a backup outside GitHub, save that text in a password manager.
 
 3. Push a tag such as `v1.0.0`. The workflow builds a signed APK, names it
    `resume-player-<version>.apk`, and attaches it to a GitHub Release. `versionName` comes from the
