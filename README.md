@@ -60,29 +60,28 @@ volume or receive reliable hardware volume-button events while the screen is loc
 
 Releases are built by `.github/workflows/release.yml` on GitHub Actions.
 
-1. Generate one signing keystore and keep it outside Git. The alias and both passwords must match
-   the values fixed in the workflow (`resume-player`):
+1. Run this once to create the signing keystore and print the secret value. The alias and both
+   passwords must match the values fixed in the workflow (`resume-player`):
 
    ```sh
    keytool -genkeypair -v -keystore resume-player.jks -alias resume-player \
      -keyalg RSA -keysize 2048 -validity 10000 \
      -storepass resume-player -keypass resume-player \
-     -dname 'CN=Resume Player'
-   base64 -i resume-player.jks | tr -d '\n'
+     -dname 'CN=Resume Player' >/dev/null && base64 -i resume-player.jks | tr -d '\n'
    ```
+
+   On Linux, replace `base64 -i resume-player.jks | tr -d '\n'` with
+   `base64 -w0 resume-player.jks`.
 
 2. Add one repository secret:
 
-   - `KEYSTORE_BASE64` — output of this command (run next to the generated file):
+   - `KEYSTORE_BASE64` — the text printed by the command above.
 
-     ```sh
-     base64 -i resume-player.jks | tr -d '\n'     # macOS
-     base64 -w0 resume-player.jks                  # Linux
-     ```
-
-   The alias and passwords are deliberately simple and are stored in the workflow: without the
-   keystore in the secret they cannot sign anything. Keep the `.jks` file in a safe place — it is
-   the only thing that lets updates keep the same signature.
+   `keytool` creates the keystore; `base64` turns that file into one line of text for the secret.
+   Do not rerun the command for the same app: a new keystore means a new signature and Obtainium
+   will refuse the update. The alias and passwords are deliberately simple and live in the
+   workflow: without the keystore in the secret they cannot sign anything. Keep the `.jks` file in a
+   safe place — it is the only thing that lets updates keep the same signature.
 
 3. Push a tag such as `v1.0.0`. The workflow builds a signed APK, names it
    `resume-player-<version>.apk`, and attaches it to a GitHub Release. `versionName` comes from the
