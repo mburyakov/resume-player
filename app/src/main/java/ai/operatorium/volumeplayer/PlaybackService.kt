@@ -51,6 +51,8 @@ class PlaybackService : MediaSessionService() {
                 /* handleAudioFocus = */ true,
             )
             .setHandleAudioBecomingNoisy(true)
+            // Media3 only observes system volume and emits callbacks when this is enabled.
+            .setDeviceVolumeControlEnabled(true)
             .setWakeMode(C.WAKE_MODE_LOCAL)
             .build()
 

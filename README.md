@@ -42,6 +42,8 @@ An explicit pause from the app or notification also cancels the pending resume.
   screen.
 - System volume is observed with `Player.Listener.onDeviceVolumeChanged(volume, muted)`. This is
   the Media3 device-volume stream (`STREAM_MUSIC`), not the player's local float volume.
+  `setDeviceVolumeControlEnabled(true)` enables this observation; without it ExoPlayer does not
+  report system volume changes.
 - Reaching zero saves `player.currentPosition`, pauses, and keeps the foreground notification.
   Volume above zero clears the pending state, seeks back, and resumes. Repeated volume-down
   presses at zero do not overwrite the saved position.
