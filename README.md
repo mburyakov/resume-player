@@ -1,8 +1,9 @@
 # Resume Player
 
 A minimal native Android audio player. It plays local audio files with the screen locked and
-pauses when the system media volume reaches zero. Raising the volume above zero resumes from the
-same position.
+pauses when the system media volume reaches zero. Raising the volume above zero within ten minutes
+resumes from the same position. After ten minutes without resuming, the notification disappears
+and the player closes, keeping the track and position for its next launch.
 
 The application ID is `ai.operatorium.volumeplayer` and stays stable across releases.
 
@@ -28,9 +29,13 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 2. Tap play.
 3. Turn the media volume down to zero: playback pauses and the notification says
    **Volume up to continue**.
-4. Press volume up at any time, even much later: playback resumes from the saved position while
-   the notification is present.
-5. Swipe away the notification or tap **Stop**: the pending resume is cancelled and pressing
+4. Press volume up within ten minutes, including with the display off: playback resumes from the
+   saved position. Each new pause at zero starts a new ten-minute window; pressing volume down
+   again at zero does not extend it.
+5. After ten minutes without resuming, the player stops its silent output and service, removes the
+   notification, and closes its activity/task. Unlocking reveals whatever was underneath. The
+   selected track and position remain saved; open the app and tap play to continue later.
+6. Swipe away the notification or tap **Stop**: the pending resume is cancelled and pressing
    volume up does nothing.
 
 An explicit pause from the app or notification also cancels the pending resume.
@@ -44,12 +49,21 @@ An explicit pause from the app or notification also cancels the pending resume.
   the Media3 device-volume stream (`STREAM_MUSIC`), not the player's local float volume.
   `setDeviceVolumeControlEnabled(true)` enables this observation; without it ExoPlayer does not
   report system volume changes.
-- Reaching zero saves `player.currentPosition`, pauses, and keeps the foreground notification.
-  Volume above zero clears the pending state, seeks back, and resumes. Repeated volume-down
-  presses at zero do not overwrite the saved position.
-- The service keeps its foreground notification explicitly while waiting because Media3's paused
-  foreground timeout is limited to ten minutes. No long-lived wake lock is held while paused; a
-  short timeout wake lock is taken only in the volume-up handler.
+- Reaching zero saves the playlist index and `player.currentPosition` and pauses the content.
+  A separate static PCM `AudioTrack` loops digital zeros with power-saving output requested,
+  keeping music volume keys active while the display is off. Its buffer uses the native output
+  sample rate, PCM16 mono and a five-second loop. It needs no application refill loop or decoder.
+- The ten-minute deadline uses elapsed real time and is persisted with the boot count, so service
+  recreation cannot grant a new window and a reboot cannot rearm stale waiting state. A handler
+  and a listener-based wakeup alarm schedule cleanup; volume callbacks and activity return also
+  check expiry. Android can defer alarm delivery in power-saving modes; an expired wait cannot
+  resume playback even if a callback arrives late.
+- Resuming or cancelling releases the silent output and cancels the timeout. Expiry additionally
+  releases the media session/player, removes the notification and finishes the app's task without
+  launching another app. Playback position and playlist index survive cleanup.
+- No permanent app-held wake lock is added; a short wake lock is used when resuming. The system
+  mixer/audio hardware can still consume power or hold an `AudioMix` wake lock while silence is
+  active. This workaround is not DSP offload. UI position polling stops while paused or invisible.
 - Selected files are copied into app-private storage, so playback does not depend on the source
   document URI staying valid.
 - The notification has a non-ongoing style, a **Stop** action, and a delete intent. Swiping it away
@@ -105,13 +119,25 @@ A manual release can also be started with **Run workflow** and an explicit versi
 With a device connected:
 
 ```sh
-adb shell dumpsys power | grep -i 'wake.*lock'      # no long wake lock while paused at zero
+adb shell dumpsys power | grep -i 'wake.*lock'      # check app and system AudioMix wake locks
 adb shell dumpsys audio                              # media stream volume/mute state
 adb shell cmd audio set-enable-hardening enable      # Android 17 background-audio hardening
 adb shell dumpsys deviceidle force-idle              # simulate Doze while waiting
 adb shell dumpsys deviceidle unforce
 ```
 
-Manual checks: lock the screen while playing; press volume down to zero; wait longer than ten
-minutes; press volume up and confirm the same position; dismiss the notification and confirm no
-resume.
+Manual checks:
+
+- Lock the screen while playing, reduce volume to zero, then raise it before ten minutes and
+  confirm the same position resumes without waking the display.
+- Pause at zero again, wait more than ten minutes, and confirm the notification disappears,
+  volume up does nothing, and unlocking shows the screen underneath the closed player.
+- Reopen the app and tap play at audible volume; confirm the same track and position are restored,
+  including a track other than the first in a playlist.
+- Repeat volume-down presses at zero and confirm they do not extend the deadline. Resume and
+  pause again and confirm that the previous timeout cannot close the new waiting window.
+- Dismiss the notification or tap Stop and confirm there is no silent output or pending timeout.
+- Check the timeout while the app is visible, in the background, and after service recreation.
+
+See [screen-off volume investigation](docs/screen-off-volume.md) for the AOSP policy behind the
+silent-output workaround, and [power considerations](docs/silent-audio-power.md) for its cost.

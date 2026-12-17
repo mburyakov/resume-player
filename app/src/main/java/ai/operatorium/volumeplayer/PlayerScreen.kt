@@ -35,6 +35,9 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.media3.common.Player
 import androidx.media3.session.MediaController
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.delay
 
 private val Background = Color(0xFF101010)
@@ -60,12 +63,12 @@ private data class PlayerUiState(
     val isPlaying: Boolean = false,
     val positionMs: Long = 0L,
     val durationMs: Long = 0L,
-    val pausedByZero: Boolean = false,
 )
 
 @Composable
 private fun rememberPlayerState(controller: MediaController?): PlayerUiState {
     var state by remember { mutableStateOf(PlayerUiState()) }
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
 
     DisposableEffect(controller) {
         if (controller == null) return@DisposableEffect onDispose {}
@@ -79,11 +82,13 @@ private fun rememberPlayerState(controller: MediaController?): PlayerUiState {
         onDispose { controller.removeListener(listener) }
     }
 
-    if (controller != null) {
-        LaunchedEffect(controller) {
-            while (true) {
-                state = state.copy(positionMs = controller.currentPosition)
-                delay(500L)
+    LaunchedEffect(controller, lifecycle, state.isPlaying) {
+        if (controller != null && state.isPlaying) {
+            lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                while (true) {
+                    state = state.copy(positionMs = controller.currentPosition)
+                    delay(500L)
+                }
             }
         }
     }
@@ -98,7 +103,6 @@ private fun stateFrom(controller: MediaController): PlayerUiState =
         isPlaying = controller.isPlaying,
         positionMs = controller.currentPosition,
         durationMs = controller.duration.takeIf { it > 0 } ?: 0L,
-        pausedByZero = controller.sessionExtras.getBoolean(KEY_PAUSED_BY_ZERO, false),
     )
 
 @Composable
@@ -107,6 +111,7 @@ fun PlayerScreen(
     onOpenAudio: () -> Unit,
     onNotificationSettings: () -> Unit,
     notificationsGranted: Boolean,
+    pausedByZero: Boolean,
 ) {
     val state = rememberPlayerState(controller)
 
@@ -126,7 +131,7 @@ fun PlayerScreen(
             )
 
             val subtitle = when {
-                state.pausedByZero -> stringResource(R.string.waiting_for_volume)
+                pausedByZero -> stringResource(R.string.waiting_for_volume)
                 state.isPlaying -> stringResource(R.string.playing)
                 state.hasTrack -> stringResource(R.string.paused)
                 else -> ""

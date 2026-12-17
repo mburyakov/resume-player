@@ -1,18 +1,28 @@
 package ai.operatorium.volumeplayer
 
+import android.app.ActivityManager
+import android.app.AlarmManager
 import android.app.Notification
 import android.app.PendingIntent
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.media.AudioManager
 import androidx.core.app.NotificationCompat
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.os.PowerManager
+import android.os.SystemClock
+import android.provider.Settings
+import android.util.Log
 import androidx.core.app.NotificationChannelCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.app.ServiceCompat
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
+import androidx.media3.common.ForwardingPlayer
 import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.common.Player
 import androidx.media3.common.Timeline
@@ -25,6 +35,17 @@ class PlaybackService : MediaSessionService() {
 
     private lateinit var player: ExoPlayer
     private lateinit var session: MediaSession
+    private val silentMediaOutput = SilentMediaOutput()
+    private val timeoutHandler = Handler(Looper.getMainLooper())
+    private val timeoutRunnable = Runnable { expireResumeWindow() }
+    private val timeoutAlarm = AlarmManager.OnAlarmListener { expireResumeWindow() }
+    private var resumeDeadline: ResumeDeadline? = null
+    private var shuttingDown = false
+    private var resourcesReleased = false
+    private var notificationDismissed = false
+
+    private val bootCount: Int
+        get() = Settings.Global.getInt(contentResolver, Settings.Global.BOOT_COUNT, -1)
 
     private val wakeLock: PowerManager.WakeLock by lazy {
         getSystemService(PowerManager::class.java)
@@ -34,6 +55,7 @@ class PlaybackService : MediaSessionService() {
 
     private var pausedByZero = false
     private var savedPositionMs = 0L
+    private var savedMediaIndex = 0
 
     override fun onCreate() {
         super.onCreate()
@@ -41,6 +63,8 @@ class PlaybackService : MediaSessionService() {
 
         pausedByZero = PlaylistStore.pausedByZero(this)
         savedPositionMs = PlaylistStore.position(this)
+        savedMediaIndex = PlaylistStore.mediaIndex(this)
+        resumeDeadline = PlaylistStore.resumeDeadline(this)
 
         player = ExoPlayer.Builder(this)
             .setAudioAttributes(
@@ -58,20 +82,25 @@ class PlaybackService : MediaSessionService() {
 
         val storedPaths = PlaylistStore.paths(this)
         if (storedPaths.isNotEmpty()) {
-            player.setMediaItems(storedPaths.map(::mediaItemFromFile), 0, savedPositionMs)
+            savedMediaIndex = savedMediaIndex.coerceIn(storedPaths.indices)
+            player.setMediaItems(storedPaths.map(::mediaItemFromFile), savedMediaIndex, savedPositionMs)
+            player.prepare()
         }
 
         player.addListener(object : Player.Listener {
             override fun onDeviceVolumeChanged(volume: Int, muted: Boolean) {
-                if (volume <= 0 || muted) {
-                    if (player.isPlaying) pauseForZero()
+                if (shuttingDown || expireResumeWindow()) return
+                // Read the current stream state; Media3's asynchronous cache may lag behind it.
+                if (isSilent()) {
+                    if (player.playWhenReady) pauseForZero()
                 } else if (pausedByZero) {
                     resumeFromZero()
                 }
             }
 
             override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
-                if (!playWhenReady) return
+                if (shuttingDown || expireResumeWindow() || !playWhenReady) return
+                notificationDismissed = false
                 when {
                     pausedByZero && isSilent() -> {
                         // An explicit play while still silent must not advance the saved position.
@@ -80,7 +109,7 @@ class PlaybackService : MediaSessionService() {
 
                     pausedByZero -> {
                         clearPausedByZero()
-                        player.seekTo(savedPositionMs)
+                        player.seekTo(savedMediaIndex, savedPositionMs)
                     }
 
                     isSilent() && player.mediaItemCount > 0 -> pauseForZero()
@@ -89,38 +118,84 @@ class PlaybackService : MediaSessionService() {
             }
 
             override fun onIsPlayingChanged(isPlaying: Boolean) {
-                if (isPlaying) {
+                if (shuttingDown) return
+                if (isPlaying && player.isPlaying && !pausedByZero) {
+                    silentMediaOutput.stop()
                     releaseWakeLock()
                     triggerNotificationUpdate()
                 } else if (!pausedByZero && ::player.isInitialized) {
                     savedPositionMs = player.currentPosition.coerceAtLeast(0L)
+                    savedMediaIndex = player.currentMediaItemIndex.coerceAtLeast(0)
                     persistState()
                 }
             }
 
+            override fun onPlayerError(error: PlaybackException) {
+                if (!shuttingDown) {
+                    clearPausedByZero()
+                    player.pause()
+                    releaseWakeLock()
+                }
+            }
+
             override fun onTimelineChanged(timeline: Timeline, reason: Int) {
+                if (shuttingDown) return
                 PlaylistStore.savePaths(this@PlaybackService, pathsOf(player))
             }
         })
 
-        session = MediaSession.Builder(this, player).build()
+        // Explicit controller pauses cancel waiting even if the raw player is already paused.
+        val sessionPlayer = object : ForwardingPlayer(player) {
+            override fun play() {
+                if (player.playbackState == Player.STATE_IDLE) player.prepare()
+                super.play()
+            }
+
+            override fun pause() {
+                clearPausedByZero()
+                super.pause()
+            }
+
+            override fun setPlayWhenReady(playWhenReady: Boolean) {
+                if (!playWhenReady) clearPausedByZero()
+                super.setPlayWhenReady(playWhenReady)
+            }
+
+            override fun stop() {
+                clearPausedByZero()
+                super.stop()
+            }
+        }
+        session = MediaSession.Builder(this, sessionPlayer).build()
         addSession(session)
 
         publishState()
+        if (pausedByZero && !expireResumeWindow()) {
+            if (player.mediaItemCount == 0 || !silentMediaOutput.start()) {
+                stopPlaybackAndSelf(closeTask = true)
+            } else {
+                scheduleResumeTimeout()
+                triggerNotificationUpdate()
+            }
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (shuttingDown || expireResumeWindow()) return START_NOT_STICKY
         when (intent?.action) {
             ACTION_TOGGLE -> {
                 if (player.isPlaying) {
+                    clearPausedByZero()
                     player.pause()
                 } else {
                     if (player.mediaItemCount == 0) {
                         val paths = PlaylistStore.paths(this)
                         if (paths.isNotEmpty()) {
-                            player.setMediaItems(paths.map(::mediaItemFromFile), 0, savedPositionMs)
+                            savedMediaIndex = savedMediaIndex.coerceIn(paths.indices)
+                            player.setMediaItems(paths.map(::mediaItemFromFile), savedMediaIndex, savedPositionMs)
                         }
                     }
+                    if (player.playbackState == Player.STATE_IDLE) player.prepare()
                     player.play()
                 }
                 triggerNotificationUpdate()
@@ -129,22 +204,30 @@ class PlaybackService : MediaSessionService() {
             ACTION_STOP -> stopPlaybackAndSelf()
 
             ACTION_RESET -> {
+                cancelResumeTimeout()
+                silentMediaOutput.stop()
+                resumeDeadline = null
                 savedPositionMs = 0L
+                savedMediaIndex = 0
                 pausedByZero = false
                 persistState()
                 publishState()
                 triggerNotificationUpdate()
             }
+
+            ACTION_CHECK_TIMEOUT -> return START_NOT_STICKY
         }
         return super.onStartCommand(intent, flags, startId)
     }
 
-    override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession = session
+    override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? =
+        if (shuttingDown || expireResumeWindow()) null else session
 
     override fun onUpdateNotification(
         mediaSession: MediaSession,
         startInForegroundRequired: Boolean,
     ) {
+        if (shuttingDown || notificationDismissed) return
         val keepInForeground =
             startInForegroundRequired || pausedByZero || player.isPlaying || player.playWhenReady
         if (keepInForeground) {
@@ -164,37 +247,68 @@ class PlaybackService : MediaSessionService() {
     }
 
     override fun onDestroy() {
-        releaseWakeLock()
-        if (::session.isInitialized) session.release()
-        if (::player.isInitialized) player.release()
+        shuttingDown = true
+        releasePlaybackResources()
         super.onDestroy()
     }
 
+    private fun releasePlaybackResources() {
+        if (resourcesReleased) return
+        resourcesReleased = true
+        cancelResumeTimeout()
+        silentMediaOutput.stop()
+        releaseWakeLock()
+        if (::session.isInitialized) {
+            removeSession(session)
+            session.release()
+        }
+        if (::player.isInitialized) player.release()
+    }
+
     private fun isSilent(): Boolean =
-        player.deviceVolume <= 0 || player.isDeviceMuted
+        getSystemService(AudioManager::class.java).let { audioManager ->
+            audioManager.getStreamVolume(AudioManager.STREAM_MUSIC) <= 0 ||
+                audioManager.isStreamMute(AudioManager.STREAM_MUSIC)
+        }
 
     private fun pauseForZero() {
-        if (pausedByZero) return
+        if (shuttingDown || pausedByZero) return
         savedPositionMs = player.currentPosition.coerceAtLeast(0L)
+        savedMediaIndex = player.currentMediaItemIndex.coerceAtLeast(0)
         pausedByZero = true
+        resumeDeadline = ResumeDeadline.start(SystemClock.elapsedRealtime(), bootCount)
         persistState()
+        // Start before pausing the content so the music output remains continuously active.
+        if (!silentMediaOutput.start()) {
+            stopPlaybackAndSelf(closeTask = true)
+            return
+        }
         player.pause()
         publishState()
+        scheduleResumeTimeout()
         triggerNotificationUpdate()
     }
 
     private fun resumeFromZero() {
-        if (!pausedByZero) return
+        if (shuttingDown || !pausedByZero || expireResumeWindow()) return
+        cancelResumeTimeout()
+        resumeDeadline = null
         pausedByZero = false
         persistState()
         publishState()
         acquireWakeLock()
-        player.seekTo(savedPositionMs)
+        player.seekTo(savedMediaIndex, savedPositionMs)
+        if (player.playbackState == Player.STATE_IDLE) player.prepare()
         player.play()
+        silentMediaOutput.stop()
         triggerNotificationUpdate()
     }
 
     private fun clearPausedByZero() {
+        if (shuttingDown) return
+        cancelResumeTimeout()
+        silentMediaOutput.stop()
+        resumeDeadline = null
         if (!pausedByZero) return
         pausedByZero = false
         persistState()
@@ -203,8 +317,42 @@ class PlaybackService : MediaSessionService() {
     }
 
     private fun persistState() {
-        PlaylistStore.savePosition(this, savedPositionMs)
-        PlaylistStore.savePausedByZero(this, pausedByZero)
+        PlaylistStore.savePlaybackState(this, savedPositionMs, savedMediaIndex, resumeDeadline)
+    }
+
+    private fun expireResumeWindow(): Boolean {
+        if (shuttingDown) return true
+        if (!pausedByZero) return false
+        val remaining = resumeDeadline?.remainingMs(SystemClock.elapsedRealtime(), bootCount) ?: 0L
+        if (remaining > 0) return false
+        stopPlaybackAndSelf(closeTask = true)
+        return true
+    }
+
+    private fun scheduleResumeTimeout() {
+        cancelResumeTimeout()
+        val deadline = resumeDeadline ?: return
+        if (expireResumeWindow()) return
+        val remaining = deadline.remainingMs(SystemClock.elapsedRealtime(), bootCount)
+        timeoutHandler.postDelayed(timeoutRunnable, remaining)
+        // Listener-based exact alarms need no exact-alarm permission and include time asleep.
+        // The foreground service owns the listener for the entire waiting window.
+        try {
+            getSystemService(AlarmManager::class.java).setExact(
+                AlarmManager.ELAPSED_REALTIME_WAKEUP,
+                deadline.elapsedRealtimeMs,
+                "volume-resume-timeout",
+                timeoutAlarm,
+                timeoutHandler,
+            )
+        } catch (e: SecurityException) {
+            Log.w("PlaybackService", "Exact timeout unavailable; using the playback timer", e)
+        }
+    }
+
+    private fun cancelResumeTimeout() {
+        timeoutHandler.removeCallbacks(timeoutRunnable)
+        getSystemService(AlarmManager::class.java).cancel(timeoutAlarm)
     }
 
     private fun publishState() {
@@ -223,14 +371,32 @@ class PlaybackService : MediaSessionService() {
         if (wakeLock.isHeld) wakeLock.release()
     }
 
-    private fun stopPlaybackAndSelf() {
-        savedPositionMs = if (::player.isInitialized) player.currentPosition.coerceAtLeast(0L) else 0L
+    private fun stopPlaybackAndSelf(closeTask: Boolean = false) {
+        if (shuttingDown) return
+        shuttingDown = closeTask
+        notificationDismissed = true
+        if (!pausedByZero && ::player.isInitialized) {
+            savedPositionMs = player.currentPosition.coerceAtLeast(0L)
+            savedMediaIndex = player.currentMediaItemIndex.coerceAtLeast(0)
+        }
         pausedByZero = false
-        persistState()
+        resumeDeadline = null
+        cancelResumeTimeout()
+        silentMediaOutput.stop()
         releaseWakeLock()
+        persistState()
         if (::player.isInitialized) player.pause()
         if (::session.isInitialized) publishState()
+        // A visible, bound UI can still play again after Stop. A timeout also disconnects it.
+        if (closeTask) releasePlaybackResources()
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+        NotificationManagerCompat.from(this).cancel(NOTIFICATION_ID)
+        if (closeTask) {
+            sendBroadcast(Intent(ACTION_CLOSE_PLAYER).setPackage(packageName))
+            getSystemService(ActivityManager::class.java).appTasks.forEach { task ->
+                if (task.taskInfo?.baseActivity?.packageName == packageName) task.finishAndRemoveTask()
+            }
+        }
         stopSelf()
     }
 

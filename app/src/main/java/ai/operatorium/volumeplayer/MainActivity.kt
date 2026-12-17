@@ -2,7 +2,10 @@ package ai.operatorium.volumeplayer
 
 import android.Manifest
 import android.content.ComponentName
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
@@ -26,8 +29,14 @@ class MainActivity : ComponentActivity() {
 
     private val controllerState = mutableStateOf<MediaController?>(null)
     private val notificationsGranted = mutableStateOf(true)
+    private val sessionExtras = mutableStateOf(Bundle.EMPTY)
     private var controllerFuture: ListenableFuture<MediaController>? = null
     private var pendingItems: List<MediaItem>? = null
+    private val closeReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (isTaskRoot) finishAndRemoveTask() else finish()
+        }
+    }
 
     private val openAudioLauncher =
         registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
@@ -41,6 +50,12 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        ContextCompat.registerReceiver(
+            this,
+            closeReceiver,
+            IntentFilter(ACTION_CLOSE_PLAYER),
+            ContextCompat.RECEIVER_NOT_EXPORTED,
+        )
 
         notificationsGranted.value = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
             checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
@@ -49,7 +64,17 @@ class MainActivity : ComponentActivity() {
         }
 
         val token = SessionToken(this, ComponentName(this, PlaybackService::class.java))
-        val future = MediaController.Builder(this, token).buildAsync()
+        val future = MediaController.Builder(this, token)
+            .setListener(object : MediaController.Listener {
+                override fun onExtrasChanged(controller: MediaController, extras: Bundle) {
+                    sessionExtras.value = extras
+                }
+
+                override fun onDisconnected(controller: MediaController) {
+                    controllerState.value = null
+                }
+            })
+            .buildAsync()
         controllerFuture = future
         future.addListener({
             controllerState.value = try {
@@ -57,6 +82,7 @@ class MainActivity : ComponentActivity() {
             } catch (e: Exception) {
                 null
             }
+            sessionExtras.value = controllerState.value?.sessionExtras ?: Bundle.EMPTY
             pendingItems?.let { items ->
                 applyItems(controllerState.value, items)
                 pendingItems = null
@@ -72,6 +98,7 @@ class MainActivity : ComponentActivity() {
                     onOpenAudio = { openAudioLauncher.launch(arrayOf("audio/*")) },
                     onNotificationSettings = ::openNotificationSettings,
                     notificationsGranted = notificationsGranted.value,
+                    pausedByZero = sessionExtras.value.getBoolean(KEY_PAUSED_BY_ZERO, false),
                 )
             }
         }
@@ -82,7 +109,16 @@ class MainActivity : ComponentActivity() {
         handleIncomingIntent(intent)
     }
 
+    override fun onResume() {
+        super.onResume()
+        // Reconcile the monotonic deadline before a returning UI can resume expired playback.
+        if (PlaylistStore.pausedByZero(this)) {
+            startService(Intent(this, PlaybackService::class.java).setAction(ACTION_CHECK_TIMEOUT))
+        }
+    }
+
     override fun onDestroy() {
+        unregisterReceiver(closeReceiver)
         controllerState.value = null
         controllerFuture?.let(MediaController::releaseFuture)
         super.onDestroy()
