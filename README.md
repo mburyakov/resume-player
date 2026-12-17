@@ -82,12 +82,12 @@ Releases are built by `.github/workflows/release.yml` on GitHub Actions.
    - `KEYSTORE_BASE64` — the text printed by the command above.
 
    `keytool` creates the keystore; `base64` turns that file into one line of text for the secret.
-   Do not rerun the command for the same app: a new keystore means a new signature and Obtainium
-   will refuse the update. The alias and passwords are deliberately simple and live in the
-   workflow: without the keystore in the secret they cannot sign anything.
-
-   GitHub does not show a secret's value again. After this command the keystore exists only in
-   `KEYSTORE_BASE64`; if you want a backup outside GitHub, save that text in a password manager.
+   The keystore lives only in `KEYSTORE_BASE64`: every release is signed by GitHub Actions from
+   that secret, and no local copy is needed. Running the command again produces a different
+   keystore, but that changes nothing until you replace the secret. Replacing `KEYSTORE_BASE64`
+   changes the signature, so Obtainium will refuse to update already installed users; they would
+   have to reinstall. The alias and passwords are deliberately simple and live in the workflow:
+   without the keystore in the secret they cannot sign anything.
 
 3. Push a tag such as `v1.0.0`. The workflow builds a signed APK, names it
    `resume-player-<version>.apk`, and attaches it to a GitHub Release. `versionName` comes from the
@@ -95,8 +95,8 @@ Releases are built by `.github/workflows/release.yml` on GitHub Actions.
    increasing version.
 
 4. In Obtainium, add a GitHub app with repository `mburyakov/resume-player`. Obtainium reads the
-   latest GitHub Release and installs the `.apk` asset. Keep the same keystore forever so updates
-   keep the same signature.
+   latest GitHub Release and installs the `.apk` asset. Updates keep the same signature for as long
+   as `KEYSTORE_BASE64` is not changed.
 
 A manual release can also be started with **Run workflow** and an explicit version name.
 
