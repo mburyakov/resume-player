@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Resume Player</string>
+    <string name="channel_name">Playback</string>
+    <string name="channel_description">Keeps audio controls available while the player is open</string>
+    <string name="open_audio">Open audio</string>
+    <string name="play">Play</string>
+    <string name="pause">Pause</string>
+    <string name="stop">Stop</string>
+    <string name="no_track">No track selected</string>
+    <string name="waiting_for_volume">Paused at zero volume. Press volume up to continue.</string>
+    <string name="playing">Playing</string>
+    <string name="paused">Paused</string>
+    <string name="notification_waiting">Volume up to continue</string>
+    <string name="notification_playing">Playing</string>
+    <string name="notification_paused">Paused</string>
+    <string name="notifications_required">Enable notifications to keep playback alive with the screen locked.</string>
+    <string name="settings">Settings</string>
+</resources>
