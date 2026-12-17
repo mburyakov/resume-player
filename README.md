@@ -60,22 +60,29 @@ volume or receive reliable hardware volume-button events while the screen is loc
 
 Releases are built by `.github/workflows/release.yml` on GitHub Actions.
 
-1. Generate one signing keystore and keep it outside Git:
+1. Generate one signing keystore and keep it outside Git. The alias and both passwords must match
+   the values fixed in the workflow (`resume-player`):
 
    ```sh
    keytool -genkeypair -v -keystore resume-player.jks -alias resume-player \
      -keyalg RSA -keysize 2048 -validity 10000 \
-     -storepass '<store password>' -keypass '<key password>' \
+     -storepass resume-player -keypass resume-player \
      -dname 'CN=Resume Player'
    base64 -i resume-player.jks | tr -d '\n'
    ```
 
-2. Add repository secrets:
+2. Add one repository secret:
 
-   - `KEYSTORE_BASE64` — base64 text from the command above
-   - `KEYSTORE_PASSWORD` — store password
-   - `KEY_ALIAS` — `resume-player` (or the alias you chose)
-   - `KEY_PASSWORD` — key password
+   - `KEYSTORE_BASE64` — output of this command (run next to the generated file):
+
+     ```sh
+     base64 -i resume-player.jks | tr -d '\n'     # macOS
+     base64 -w0 resume-player.jks                  # Linux
+     ```
+
+   The alias and passwords are deliberately simple and are stored in the workflow: without the
+   keystore in the secret they cannot sign anything. Keep the `.jks` file in a safe place — it is
+   the only thing that lets updates keep the same signature.
 
 3. Push a tag such as `v1.0.0`. The workflow builds a signed APK, names it
    `resume-player-<version>.apk`, and attaches it to a GitHub Release. `versionName` comes from the
